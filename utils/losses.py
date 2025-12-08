@@ -1,5 +1,6 @@
 import torch
 import pandas as pd
+import torch.nn.functional as F
 
 
 def compute_frequency_class_weights(labels, label2id):
@@ -16,3 +17,26 @@ def compute_frequency_class_weights(labels, label2id):
 
     weights = weights / weights.mean()
     return weights
+
+
+def focal_loss(logits, targets, weight=None, gamma: float = 2.0):
+    """Compute multi-class focal loss.
+
+    Args:
+        logits: Tensor of shape (batch, num_classes).
+        targets: Long tensor of shape (batch,).
+        weight: Optional class weights tensor of shape (num_classes,).
+        gamma: Focusing parameter.
+    """
+    log_probs = F.log_softmax(logits, dim=-1)
+    probs = log_probs.exp()
+    target_logp = log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
+    target_p = probs.gather(1, targets.unsqueeze(1)).squeeze(1)
+    focal_factor = (1.0 - target_p).pow(gamma)
+
+    loss = -focal_factor * target_logp
+    if weight is not None:
+        class_w = weight.gather(0, targets)
+        loss = loss * class_w
+
+    return loss.mean()

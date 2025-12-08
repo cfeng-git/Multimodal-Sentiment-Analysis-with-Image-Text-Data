@@ -12,7 +12,7 @@ from models.multimodal import MultimodalClassifier
 from models.text_only import TextClassifier
 from utils.config import load_config, merge_config_and_args, validate_config
 from tqdm.auto import tqdm 
-from utils.losses import compute_frequency_class_weights
+from utils.losses import compute_frequency_class_weights, focal_loss
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_SPLIT_DIR = PROJECT_ROOT / "data" / "MVSA" / "splits"
@@ -155,6 +155,10 @@ def main():
     class_weighting = config["training"].get("class_weighting", "inverse_frequency")
     if class_weighting not in ("inverse_frequency", "none"):
         raise ValueError(f"training.class_weighting must be 'inverse_frequency' or 'none', got {class_weighting}")
+    loss_type = config["training"].get("loss_type", "cross_entropy")
+    if loss_type not in ("cross_entropy", "focal"):
+        raise ValueError(f"training.loss_type must be 'cross_entropy' or 'focal', got {loss_type}")
+    focal_gamma = float(config["training"].get("focal_gamma", 2.0))
     training_mode = args.training
 
     # model selection (name corresponds to a class under models/)
@@ -289,11 +293,19 @@ def main():
             with torch.set_grad_enabled(train):
                 outputs = model(**model_inputs)
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
-                loss = torch.nn.functional.cross_entropy(
-                    logits,
-                    batch["labels"],
-                    weight=class_weights,
-                )
+                if loss_type == "cross_entropy":
+                    loss = torch.nn.functional.cross_entropy(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                    )
+                else:
+                    loss = focal_loss(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                        gamma=focal_gamma,
+                    )
                 if train:
                     loss.backward()
                     optimizer.step()

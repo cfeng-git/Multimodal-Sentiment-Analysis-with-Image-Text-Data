@@ -1,9 +1,10 @@
 training:
   batch_size: 32
-  num_epochs: 10
+  num_epochs: 5
   learning_rate: 1e-4
   weight_decay: 0.01
   seed: 42
+  class_weighting: inverse_frequency  # options: inverse_frequency, none
 
 model:
   name: multimodal   # options: text_only, image_only, multimodal

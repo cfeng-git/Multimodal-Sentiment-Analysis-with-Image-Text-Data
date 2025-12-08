@@ -47,8 +47,5 @@ class ImageClassifier(nn.Module):
             pooled = vision_outputs.last_hidden_state[:, 0]
         logits = self.classifier(pooled)
 
-        loss = None
-        if labels is not None:
-            loss = nn.functional.cross_entropy(logits, labels)
-
-        return {"loss": loss, "logits": logits}
+        # Loss is computed in the training loop (e.g., to apply class weights), so we only return logits.
+        return {"logits": logits}

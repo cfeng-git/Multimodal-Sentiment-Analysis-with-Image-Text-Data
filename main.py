@@ -1,18 +1,29 @@
+
+print(">>> top-level main.py is executing")
+
 import argparse
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, default_collate
-from transformers import AutoImageProcessor, AutoTokenizer, set_seed
+from torch.utils.data import DataLoader
+from torch.utils.data._utils.collate import default_collate
+print(">>> a")
+from transformers import set_seed
+print(">>> t")
 from matplotlib import pyplot as plt
 import pandas as pd 
+print(">>> b")
 from data.mvsa_mv import MVSA_MV
 from models.image_only import ImageClassifier
 from models.multimodal import MultimodalClassifier
+from models.multimodal_2 import MultimodalClassifier_2
+print(">>> c")
 from models.text_only import TextClassifier
 from utils.config import load_config, merge_config_and_args, validate_config
 from tqdm.auto import tqdm 
 from utils.losses import compute_frequency_class_weights, focal_loss
+print(">>> import succeed")
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_SPLIT_DIR = PROJECT_ROOT / "data" / "MVSA" / "splits"
@@ -131,16 +142,26 @@ def plot_per_class_metrics(history, num_epochs, labels, save_dir, model_key):
 
 
 def main():
+    print(">>> Entering main()")
 
     # load configuration file as a dictionary
     args = parse_args()
+    print(">>> Parsed args:", args)
+
     config = load_config(args.config)
+    print(">>> Loaded config OK")
+
     validate_config(config)
+    print(">>> validate_config OK")
+
     config = merge_config_and_args(config, args)
+    print(">>> merge_config_and_args OK")
 
     print("Loaded config:", config.get("_config_path"))
     print("Final Config:")
     print(config)
+
+    # ... rest of your original main() code ...
 
     
 
@@ -166,7 +187,7 @@ def main():
     model_key = model_section.get("name")
     max_length = model_section.get("max_length", 128)
 
-    target_by_model = {"text_only": "text", "image_only": "image", "multimodal": "combined"}
+    target_by_model = {"text_only": "text", "image_only": "image", "multimodal": "combined", "multimodal_2": "combined"}
     if model_key not in target_by_model:
         raise ValueError(f"model.name must be one of {list(target_by_model)}, got {model_key}")
     target = target_by_model[model_key]
@@ -202,6 +223,10 @@ def main():
         model = ImageClassifier(num_labels=num_labels, label2id=label2id, id2label=id2label, model_name=vision_model_id)
         tokenizer = None
         image_processor = model.processor
+    elif model_key == "multi_2":
+        model = MultimodalClassifier_2(num_labels=num_labels, text_model_name=text_model_id, vision_model_name=vision_model_id)
+        tokenizer = model.tokenizer
+        image_processor = model.image_processor
     else:
         model = MultimodalClassifier(num_labels=num_labels, text_model_name=text_model_id, vision_model_name=vision_model_id)
         tokenizer = model.tokenizer

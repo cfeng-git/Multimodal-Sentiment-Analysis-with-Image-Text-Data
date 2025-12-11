@@ -21,6 +21,7 @@ print(">>> c")
 from models.text_only import TextClassifier
 from utils.config import load_config, merge_config_and_args, validate_config
 from tqdm.auto import tqdm 
+from utils.losses import compute_frequency_class_weights, focal_loss
 print(">>> import succeed")
 
 
@@ -72,22 +73,72 @@ def parse_args():
 
 def plot_history(history, num_epochs, save_dir, model_key):
     epochs_range = range(1, num_epochs + 1)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
-    ax1.plot(epochs_range, history["train_loss"], label="train")
-    ax1.plot(epochs_range, history["val_loss"], label="val")
-    ax1.set_title("Loss")
-    ax1.set_xlabel("Epoch")
-    ax1.legend()
-    ax2.plot(epochs_range, history["train_acc"], label="train")
-    ax2.plot(epochs_range, history["val_acc"], label="val")
-    ax2.set_title("Accuracy")
-    ax2.set_xlabel("Epoch")
-    ax2.legend()
+    fig, axes = plt.subplots(3, 2, figsize=(10, 12))
+
+    axes[0, 0].plot(epochs_range, history["train_loss"], label="train")
+    axes[0, 0].plot(epochs_range, history["val_loss"], label="val")
+    axes[0, 0].set_title("Loss")
+    axes[0, 0].set_xlabel("Epoch")
+    axes[0, 0].legend()
+
+    axes[0, 1].plot(epochs_range, history["train_acc"], label="train")
+    axes[0, 1].plot(epochs_range, history["val_acc"], label="val")
+    axes[0, 1].set_title("Accuracy")
+    axes[0, 1].set_xlabel("Epoch")
+    axes[0, 1].legend()
+
+    axes[1, 0].plot(epochs_range, history["train_precision"], label="train")
+    axes[1, 0].plot(epochs_range, history["val_precision"], label="val")
+    axes[1, 0].set_title("Precision (macro)")
+    axes[1, 0].set_xlabel("Epoch")
+    axes[1, 0].legend()
+
+    axes[1, 1].plot(epochs_range, history["train_recall"], label="train")
+    axes[1, 1].plot(epochs_range, history["val_recall"], label="val")
+    axes[1, 1].set_title("Recall (macro)")
+    axes[1, 1].set_xlabel("Epoch")
+    axes[1, 1].legend()
+
+    axes[2, 0].plot(epochs_range, history["train_f1"], label="train")
+    axes[2, 0].plot(epochs_range, history["val_f1"], label="val")
+    axes[2, 0].set_title("F1 (macro)")
+    axes[2, 0].set_xlabel("Epoch")
+    axes[2, 0].legend()
+    # Hide unused subplot
+    axes[2, 1].axis("off")
+
     fig.tight_layout()
     plot_path = save_dir / f"{model_key}_metrics.png"
     plt.savefig(plot_path)
     plt.close(fig)
     print(f"Saved training curves to {plot_path}")
+
+
+def plot_per_class_metrics(history, num_epochs, labels, save_dir, model_key):
+    """Plot per-class metrics over epochs using validation results."""
+    epochs_range = range(1, num_epochs + 1)
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    metric_keys = [
+        ("acc", "Per-Class Accuracy"),
+        ("precision", "Per-Class Precision"),
+        ("recall", "Per-Class Recall"),
+        ("f1", "Per-Class F1"),
+    ]
+
+    for ax, (key, title) in zip(axes.flat, metric_keys):
+        per_class_history = history["val_per_class"][key]
+        for cls_idx, label in enumerate(labels):
+            values = [epoch_vals[cls_idx] for epoch_vals in per_class_history]
+            ax.plot(epochs_range, values, label=str(label))
+        ax.set_title(title)
+        ax.set_xlabel("Epoch")
+        ax.legend()
+
+    fig.tight_layout()
+    plot_path = save_dir / f"{model_key}_per_class_metrics.png"
+    plt.savefig(plot_path)
+    plt.close(fig)
+    print(f"Saved per-class validation curves to {plot_path}")
 
 
 def main():
@@ -122,6 +173,13 @@ def main():
     lr = config["training"]["learning_rate"]
     weight_decay = config["training"].get("weight_decay", 0.0)
     seed = config["training"].get("seed", 42)
+    class_weighting = config["training"].get("class_weighting", "inverse_frequency")
+    if class_weighting not in ("inverse_frequency", "none"):
+        raise ValueError(f"training.class_weighting must be 'inverse_frequency' or 'none', got {class_weighting}")
+    loss_type = config["training"].get("loss_type", "cross_entropy")
+    if loss_type not in ("cross_entropy", "focal"):
+        raise ValueError(f"training.loss_type must be 'cross_entropy' or 'focal', got {loss_type}")
+    focal_gamma = float(config["training"].get("focal_gamma", 2.0))
     training_mode = args.training
 
     # model selection (name corresponds to a class under models/)
@@ -140,6 +198,9 @@ def main():
     label2id = {l: i for i, l in enumerate(labels)}
     id2label = {i: l for l, i in label2id.items()}
     num_labels = len(label2id)
+    class_weights = None
+    if class_weighting == "inverse_frequency":
+        class_weights = compute_frequency_class_weights(train_df[target_col], label2id)
 
     # try to get text_model_id and vision_model_id, otherwise use the default ones 
     text_model_id = config["model"].get("text_model_id", "vinai/bertweet-base")
@@ -222,6 +283,8 @@ def main():
     else: 
         device = torch.device("cpu") 
     model.to(device)
+    if class_weights is not None:
+        class_weights = class_weights.to(device)
 
     if args.checkpoint:
         ckpt_path = Path(args.checkpoint)
@@ -238,9 +301,10 @@ def main():
     def to_device(batch):
         return {k: v.to(device) for k, v in batch.items()}
 
-    def run_epoch(loader, train: bool):
+    def run_epoch(loader, train: bool, return_per_class: bool = False):
         model.train(mode=train)
         total_loss = total_correct = total_samples = 0
+        conf_mat = torch.zeros((num_labels, num_labels), device=device, dtype=torch.long)
         iterator = tqdm(loader, desc="train" if train else "eval", leave=False)
 
         if train:
@@ -250,12 +314,23 @@ def main():
             if batch is None:
                 continue
             batch = to_device(batch)
+            model_inputs = {k: v for k, v in batch.items() if k != "labels"}
             with torch.set_grad_enabled(train):
-                outputs = model(**batch)
+                outputs = model(**model_inputs)
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
-                loss = outputs["loss"] if isinstance(outputs, dict) else outputs.loss
-                if loss is None:
-                    loss = torch.nn.functional.cross_entropy(logits, batch["labels"])
+                if loss_type == "cross_entropy":
+                    loss = torch.nn.functional.cross_entropy(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                    )
+                else:
+                    loss = focal_loss(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                        gamma=focal_gamma,
+                    )
                 if train:
                     loss.backward()
                     optimizer.step()
@@ -265,12 +340,50 @@ def main():
             total_correct += (preds == batch["labels"]).sum().item()
             total_samples += preds.size(0)
             total_loss += loss.item() * preds.size(0)
+            cm_update = torch.bincount(
+                batch["labels"] * num_labels + preds,
+                minlength=num_labels * num_labels,
+            ).reshape(num_labels, num_labels)
+            conf_mat += cm_update
 
             avg_loss = total_loss / max(total_samples, 1)
             acc = total_correct / max(total_samples, 1)
             iterator.set_postfix(loss=f"{avg_loss:.4f}", acc=f"{acc:.4f}")
 
-        return total_loss / max(total_samples, 1), total_correct / max(total_samples, 1)
+        tp = conf_mat.diag()
+        pred_pos = conf_mat.sum(dim=0)
+        true_pos = conf_mat.sum(dim=1)
+        precision_per_class = tp / pred_pos.clamp(min=1)
+        recall_per_class = tp / true_pos.clamp(min=1)
+        per_class_acc = torch.where(true_pos > 0, tp / true_pos, torch.zeros_like(tp, dtype=torch.float))
+        precision = precision_per_class.mean().item()
+        recall = recall_per_class.mean().item()
+        f1_per_class = (2 * precision_per_class * recall_per_class) / (precision_per_class + recall_per_class + 1e-12)
+        # Only average F1 over classes that have at least one true example to avoid inflating scores.
+        support_mask = true_pos > 0
+        if support_mask.any():
+            f1 = f1_per_class[support_mask].mean().item()
+        else:
+            f1 = 0.0
+
+        base_return = (
+            total_loss / max(total_samples, 1),
+            total_correct / max(total_samples, 1),
+            precision,
+            recall,
+            f1,
+        )
+
+        if not return_per_class:
+            return base_return
+
+        per_class = {
+            "acc": per_class_acc.detach().cpu().tolist(),
+            "precision": precision_per_class.detach().cpu().tolist(),
+            "recall": recall_per_class.detach().cpu().tolist(),
+            "f1": f1_per_class.detach().cpu().tolist(),
+        }
+        return (*base_return, per_class)
 
     # DataLoaders
     def safe_collate(batch):
@@ -297,24 +410,50 @@ def main():
 
     if training_mode:
         print(f"Training {model_key} on {target} labels...")
-        history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
+        history = {
+            "train_loss": [],
+            "train_acc": [],
+            "train_precision": [],
+            "train_recall": [],
+            "train_f1": [],
+            "val_loss": [],
+            "val_acc": [],
+            "val_precision": [],
+            "val_recall": [],
+            "val_f1": [],
+            "val_per_class": {"acc": [], "precision": [], "recall": [], "f1": []},
+        }
         for epoch in range(num_epochs):
-            train_loss, train_acc = run_epoch(train_loader, train=True)
-            val_loss, val_acc = run_epoch(val_loader, train=False)
+            train_loss, train_acc, train_prec, train_rec, train_f1 = run_epoch(train_loader, train=True)
+            val_results = run_epoch(val_loader, train=False, return_per_class=True)
+            val_loss, val_acc, val_prec, val_rec, val_f1, val_per_class = val_results
             print(
                 f"Epoch {epoch + 1}/{num_epochs} | "
-                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
-                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}"
+                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} "
+                f"train_prec={train_prec:.4f} train_rec={train_rec:.4f} train_f1={train_f1:.4f} | "
+                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} "
+                f"val_prec={val_prec:.4f} val_rec={val_rec:.4f} val_f1={val_f1:.4f}"
             )
             history["train_loss"].append(train_loss)
             history["train_acc"].append(train_acc)
+            history["train_precision"].append(train_prec)
+            history["train_recall"].append(train_rec)
+            history["train_f1"].append(train_f1)
             history["val_loss"].append(val_loss)
             history["val_acc"].append(val_acc)
+            history["val_precision"].append(val_prec)
+            history["val_recall"].append(val_rec)
+            history["val_f1"].append(val_f1)
+            history["val_per_class"]["acc"].append(val_per_class["acc"])
+            history["val_per_class"]["precision"].append(val_per_class["precision"])
+            history["val_per_class"]["recall"].append(val_per_class["recall"])
+            history["val_per_class"]["f1"].append(val_per_class["f1"])
             if val_acc > best_val_acc:
                 best_val_acc = val_acc
                 torch.save(model.state_dict(), best_path)
                 print(f"  Saved new best model to {best_path} (val_acc={val_acc:.4f})")
         plot_history(history, num_epochs, save_dir, model_key)
+        plot_per_class_metrics(history, num_epochs, [id2label[i] for i in range(num_labels)], save_dir, model_key)
     else:
         print(f"Evaluating {model_key} on test split...")
 
@@ -324,8 +463,11 @@ def main():
         model.load_state_dict(state, strict=False)
         print(f"Loaded best checkpoint from {best_path} for test evaluation.")
 
-    test_loss, test_acc = run_epoch(test_loader, train=False)
-    print(f"Test loss={test_loss:.4f} test_acc={test_acc:.4f}")
+    test_loss, test_acc, test_prec, test_rec, test_f1 = run_epoch(test_loader, train=False)
+    print(
+        f"Test loss={test_loss:.4f} test_acc={test_acc:.4f} "
+        f"test_prec={test_prec:.4f} test_rec={test_rec:.4f} test_f1={test_f1:.4f}"
+    )
 
 
 if __name__ == "__main__":

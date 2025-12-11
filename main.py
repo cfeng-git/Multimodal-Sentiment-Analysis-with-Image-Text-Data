@@ -1,27 +1,20 @@
 
-print(">>> top-level main.py is executing")
-
 import argparse
 from pathlib import Path
-
 import torch
 from torch.utils.data import DataLoader
 from torch.utils.data._utils.collate import default_collate
-print(">>> a")
 from transformers import set_seed
-print(">>> t")
 from matplotlib import pyplot as plt
 import pandas as pd 
-print(">>> b")
 from data.mvsa_mv import MVSA_MV
 from models.image_only import ImageClassifier
 from models.multimodal import MultimodalClassifier
 from models.multimodal_2 import MultimodalClassifier_2
-print(">>> c")
 from models.text_only import TextClassifier
 from utils.config import load_config, merge_config_and_args, validate_config
 from tqdm.auto import tqdm 
-print(">>> import succeed")
+
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -29,8 +22,8 @@ DATA_SPLIT_DIR = PROJECT_ROOT / "data" / "MVSA" / "splits"
 TRAIN_CSV = DATA_SPLIT_DIR / "train.csv"
 VAL_CSV = DATA_SPLIT_DIR / "valid.csv"
 TEST_CSV = DATA_SPLIT_DIR / "test.csv"
-# TEXT_MODEL_ID = "vinai/bertweet-base"
-# VISION_MODEL_ID = "google/vit-base-patch16-224"
+
+
 
 
 
@@ -91,26 +84,21 @@ def plot_history(history, num_epochs, save_dir, model_key):
 
 
 def main():
-    print(">>> Entering main()")
+
 
     # load configuration file as a dictionary
     args = parse_args()
     print(">>> Parsed args:", args)
 
     config = load_config(args.config)
-    print(">>> Loaded config OK")
-
     validate_config(config)
-    print(">>> validate_config OK")
-
     config = merge_config_and_args(config, args)
-    print(">>> merge_config_and_args OK")
 
     print("Loaded config:", config.get("_config_path"))
     print("Final Config:")
     print(config)
 
-    # ... rest of your original main() code ...
+
 
     
 

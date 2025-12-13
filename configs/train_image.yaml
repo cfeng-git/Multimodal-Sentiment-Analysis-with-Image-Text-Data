@@ -1,14 +1,12 @@
 training:
-  batch_size: 32
-  num_epochs: 50
-  learning_rate: 1e-5
+  batch_size: 16
+  num_epochs: 20
+  learning_rate: 1e-4
   weight_decay: 0.01
   seed: 42
-  class_weighting: none  # options: inverse_frequency, none
-  loss_type: cross_entropy           # options: cross_entropy, focal
-  focal_gamma: 2.0                   # used if loss_type is focal
+  early_stopping_patience: 5
 
 model:
-  name: image_only   # options: text_only, image_only, multimodal
-  image_model_id: google/vit-base-patch16-224
+  name: image_only   # options: text_only, image_only, multimodal, multimodal_2, cmac, cmcn
+  vision_model_id: google/vit-base-patch16-224
   max_length: 256

@@ -1,12 +1,13 @@
 training:
-  batch_size: 32
-  num_epochs: 10
+  batch_size: 16
+  num_epochs: 20
   learning_rate: 1e-4
   weight_decay: 0.01
   seed: 42
+  early_stopping_patience: 5
 
 model:
-  name: multimodal_2   # options: text_only, image_only, multimodal
+  name: multimodal_2   # options: text_only, image_only, multimodal, multimodal_2, cmac, cmcn
   text_model_id: vinai/bertweet-base
-  image_model_id: google/vit-base-patch16-224
+  vision_model_id: google/vit-base-patch16-224
   max_length: 256

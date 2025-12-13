@@ -5,15 +5,17 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.data._utils.collate import default_collate
 from transformers import set_seed
-from matplotlib import pyplot as plt
 import pandas as pd 
 from data.mvsa_mv import MVSA_MV
 from models.image_only import ImageClassifier
 from models.multimodal import MultimodalClassifier
 from models.multimodal_2 import MultimodalClassifier_2
 from models.text_only import TextClassifier
+from models.cmac import CMAC
+from models.cmcn import CMCN
 from utils.config import load_config, merge_config_and_args, validate_config
 from tqdm.auto import tqdm 
+from utils.plotting import plot_history, plot_per_class_metrics
 
 
 
@@ -62,27 +64,6 @@ def parse_args():
 
     return parser.parse_args()
 
-
-def plot_history(history, num_epochs, save_dir, model_key):
-    epochs_range = range(1, num_epochs + 1)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
-    ax1.plot(epochs_range, history["train_loss"], label="train")
-    ax1.plot(epochs_range, history["val_loss"], label="val")
-    ax1.set_title("Loss")
-    ax1.set_xlabel("Epoch")
-    ax1.legend()
-    ax2.plot(epochs_range, history["train_acc"], label="train")
-    ax2.plot(epochs_range, history["val_acc"], label="val")
-    ax2.set_title("Accuracy")
-    ax2.set_xlabel("Epoch")
-    ax2.legend()
-    fig.tight_layout()
-    plot_path = save_dir / f"{model_key}_metrics.png"
-    plt.savefig(plot_path)
-    plt.close(fig)
-    print(f"Saved training curves to {plot_path}")
-
-
 def main():
 
 
@@ -110,6 +91,7 @@ def main():
     lr = config["training"]["learning_rate"]
     weight_decay = config["training"].get("weight_decay", 0.0)
     seed = config["training"].get("seed", 42)
+    early_stopping_patience = config["training"].get("early_stopping_patience")
     training_mode = args.training
 
     # model selection (name corresponds to a class under models/)
@@ -117,17 +99,15 @@ def main():
     model_key = model_section.get("name")
     max_length = model_section.get("max_length", 128)
 
-    target_by_model = {"text_only": "text", "image_only": "image", "multimodal": "combined", "multimodal_2": "combined"}
-    if model_key not in target_by_model:
-        raise ValueError(f"model.name must be one of {list(target_by_model)}, got {model_key}")
-    target = target_by_model[model_key]
-    target_col_map = {"text": "text_label", "image": "image_label", "combined": "combined_label"}
-    target_col = target_col_map[target]
+    label_col = "label"
     train_df = pd.read_csv(TRAIN_CSV)
-    labels = sorted(train_df[target_col].dropna().unique())
+    if label_col not in train_df.columns:
+        raise ValueError(f"Label column '{label_col}' not found in training CSV.")
+    labels = sorted(train_df[label_col].dropna().unique())
     label2id = {l: i for i, l in enumerate(labels)}
     id2label = {i: l for l, i in label2id.items()}
     num_labels = len(label2id)
+    label_names = [id2label[i] for i in range(num_labels)]
 
     # try to get text_model_id and vision_model_id, otherwise use the default ones 
     text_model_id = config["model"].get("text_model_id", "vinai/bertweet-base")
@@ -147,31 +127,75 @@ def main():
         tokenizer = model.tokenizer
         image_processor = None
     elif model_key == "image_only":
-        model = ImageClassifier(num_labels=num_labels, label2id=label2id, id2label=id2label, model_name=vision_model_id)
+        model = ImageClassifier(
+            num_labels=num_labels,
+            label2id=label2id,
+            id2label=id2label,
+            model_name=vision_model_id,
+        )
         tokenizer = None
         image_processor = model.processor
-    elif model_key == "multi_2":
-        model = MultimodalClassifier_2(num_labels=num_labels, text_model_name=text_model_id, vision_model_name=vision_model_id)
+    elif model_key == "multimodal_2":
+        model = MultimodalClassifier_2(
+            num_labels=num_labels,
+            text_model_name=text_model_id,
+            vision_model_name=vision_model_id,
+        )
+        tokenizer = model.tokenizer
+        image_processor = model.image_processor
+    elif model_key == "cmac":
+        cmac_kwargs = {
+            "text_model_name": text_model_id,
+            "vision_model_name": vision_model_id,
+            "middle_hidden_size": model_section.get("middle_hidden_size", 512),
+            "text_dropout": model_section.get("text_dropout", 0.1),
+            "image_dropout": model_section.get("image_dropout", 0.1),
+            "attention_heads": model_section.get("attention_heads", 4),
+            "attention_dropout": model_section.get("attention_dropout", 0.1),
+            "fuse_dropout": model_section.get("fuse_dropout", 0.1),
+            "out_hidden_size": model_section.get("out_hidden_size", 512),
+            "freeze_text": model_section.get("freeze_text", True),
+            "freeze_image": model_section.get("freeze_image", True),
+        }
+        model = CMAC(num_labels=num_labels, **cmac_kwargs)
+        tokenizer = model.tokenizer
+        image_processor = model.image_processor
+    elif model_key == "cmcn":
+        model = CMCN(
+            num_labels=num_labels,
+            text_model_name=text_model_id,
+            vision_model_name=vision_model_id,
+            attn_hidden_size=model_section.get("attn_hidden_size"),
+            fusion_hidden_size=model_section.get("fusion_hidden_size"),
+            dropout=model_section.get("dropout", 0.1),
+        )
         tokenizer = model.tokenizer
         image_processor = model.image_processor
     else:
-        model = MultimodalClassifier(num_labels=num_labels, text_model_name=text_model_id, vision_model_name=vision_model_id)
-        tokenizer = model.tokenizer
-        image_processor = model.image_processor
+        raise ValueError(f"Unsupported model name '{model_key}'.")
 
-    # # Build preprocessors based on modality
-    # tokenizer = AutoTokenizer.from_pretrained(TEXT_MODEL_ID, use_fast=False) if target in ("text", "combined") else None
-    # image_processor = AutoImageProcessor.from_pretrained(VISION_MODEL_ID) if target in ("image", "combined") else None
 
     # Build datasets (hardcoded split paths)
+    def infer_target(tokenizer_present, image_present):
+        if tokenizer_present and image_present:
+            return "combined"
+        if tokenizer_present:
+            return "text"
+        if image_present:
+            return "image"
+        raise ValueError("Model must provide at least one modality.")
+
+    target = infer_target(tokenizer is not None, image_processor is not None)
+
     train_ds = MVSA_MV(
         csv_path=TRAIN_CSV,
         target=target,
         max_len=max_length,
         tokenizer=tokenizer,
         image_processor=image_processor,
+        label2id=label2id,
     )
-    
+
     val_ds = MVSA_MV(
         csv_path=VAL_CSV,
         target=target,
@@ -189,26 +213,17 @@ def main():
         label2id=label2id,
     )
 
-    
 
-    # # Instantiate model
-    # if model_key == "text_only":
-    #     model = TextClassifier(num_labels=num_labels)
-    #     tokenizer = model.tokenizer
-    # elif model_key == "image_only":
-    #     model = ImageClassifier(num_labels=num_labels, label2id=label2id, id2label=id2label)
-    #     image_processor = model.processor
-    # else:
-    #     model = MultimodalClassifier(num_labels=num_labels)
-    #     tokenizer = model.tokenizer
-    #     image_processor = model.image_processor
 
     if torch.backends.mps.is_available():
         device = torch.device("mps")
+        print(f'using device: mps')
     elif torch.cuda.is_available():
         device = torch.device("cuda")
+        print(f'using device: cuda')
     else: 
         device = torch.device("cpu") 
+        print(f'using device: cpu')
     model.to(device)
 
     if args.checkpoint:
@@ -226,9 +241,10 @@ def main():
     def to_device(batch):
         return {k: v.to(device) for k, v in batch.items()}
 
-    def run_epoch(loader, train: bool):
+    def run_epoch(loader, train: bool, return_per_class: bool = False):
         model.train(mode=train)
         total_loss = total_correct = total_samples = 0
+        conf_mat = torch.zeros((num_labels, num_labels), device=device, dtype=torch.long)
         iterator = tqdm(loader, desc="train" if train else "eval", leave=False)
 
         if train:
@@ -253,12 +269,49 @@ def main():
             total_correct += (preds == batch["labels"]).sum().item()
             total_samples += preds.size(0)
             total_loss += loss.item() * preds.size(0)
+            cm_update = torch.bincount(
+                batch["labels"] * num_labels + preds,
+                minlength=num_labels * num_labels,
+            ).reshape(num_labels, num_labels)
+            conf_mat += cm_update
 
             avg_loss = total_loss / max(total_samples, 1)
             acc = total_correct / max(total_samples, 1)
             iterator.set_postfix(loss=f"{avg_loss:.4f}", acc=f"{acc:.4f}")
 
-        return total_loss / max(total_samples, 1), total_correct / max(total_samples, 1)
+        tp = conf_mat.diag().float()
+        pred_pos = conf_mat.sum(dim=0).float()
+        true_pos = conf_mat.sum(dim=1).float()
+        precision_per_class = torch.where(pred_pos > 0, tp / pred_pos, torch.zeros_like(tp))
+        recall_per_class = torch.where(true_pos > 0, tp / true_pos, torch.zeros_like(tp))
+        per_class_acc = torch.where(true_pos > 0, tp / true_pos, torch.zeros_like(tp))
+        precision = precision_per_class.mean().item()
+        recall = recall_per_class.mean().item()
+        f1_per_class = (2 * precision_per_class * recall_per_class) / (precision_per_class + recall_per_class + 1e-12)
+        support_mask = true_pos > 0
+        if support_mask.any():
+            f1 = f1_per_class[support_mask].mean().item()
+        else:
+            f1 = 0.0
+
+        base_return = (
+            total_loss / max(total_samples, 1),
+            total_correct / max(total_samples, 1),
+            precision,
+            recall,
+            f1,
+        )
+
+        if not return_per_class:
+            return base_return
+
+        per_class = {
+            "acc": per_class_acc.detach().cpu().tolist(),
+            "precision": precision_per_class.detach().cpu().tolist(),
+            "recall": recall_per_class.detach().cpu().tolist(),
+            "f1": f1_per_class.detach().cpu().tolist(),
+        }
+        return (*base_return, per_class)
 
     # DataLoaders
     def safe_collate(batch):
@@ -282,27 +335,68 @@ def main():
     save_dir.mkdir(parents=True, exist_ok=True)
     best_path = save_dir / f"{model_key}_best.pt"
     best_val_acc = -1.0
+    best_epoch = -1
+    epochs_without_improve = 0
 
     if training_mode:
-        print(f"Training {model_key} on {target} labels...")
-        history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
+        print(f"Training {model_key} ... ")
+        history = {
+            "train_loss": [],
+            "train_acc": [],
+            "train_precision": [],
+            "train_recall": [],
+            "train_f1": [],
+            "val_loss": [],
+            "val_acc": [],
+            "val_precision": [],
+            "val_recall": [],
+            "val_f1": [],
+            "val_per_class": {"acc": [], "precision": [], "recall": [], "f1": []},
+        }
         for epoch in range(num_epochs):
-            train_loss, train_acc = run_epoch(train_loader, train=True)
-            val_loss, val_acc = run_epoch(val_loader, train=False)
+            train_loss, train_acc, train_prec, train_rec, train_f1 = run_epoch(train_loader, train=True)
+            val_results = run_epoch(val_loader, train=False, return_per_class=True)
+            val_loss, val_acc, val_prec, val_rec, val_f1, val_per_class = val_results
             print(
                 f"Epoch {epoch + 1}/{num_epochs} | "
-                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
-                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}"
+                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} "
+                f"train_prec={train_prec:.4f} train_rec={train_rec:.4f} train_f1={train_f1:.4f} | "
+                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} "
+                f"val_prec={val_prec:.4f} val_rec={val_rec:.4f} val_f1={val_f1:.4f}"
             )
             history["train_loss"].append(train_loss)
             history["train_acc"].append(train_acc)
+            history["train_precision"].append(train_prec)
+            history["train_recall"].append(train_rec)
+            history["train_f1"].append(train_f1)
             history["val_loss"].append(val_loss)
             history["val_acc"].append(val_acc)
+            history["val_precision"].append(val_prec)
+            history["val_recall"].append(val_rec)
+            history["val_f1"].append(val_f1)
+            history["val_per_class"]["acc"].append(val_per_class["acc"])
+            history["val_per_class"]["precision"].append(val_per_class["precision"])
+            history["val_per_class"]["recall"].append(val_per_class["recall"])
+            history["val_per_class"]["f1"].append(val_per_class["f1"])
             if val_acc > best_val_acc:
                 best_val_acc = val_acc
+                best_epoch = epoch
+                epochs_without_improve = 0
                 torch.save(model.state_dict(), best_path)
                 print(f"  Saved new best model to {best_path} (val_acc={val_acc:.4f})")
-        plot_history(history, num_epochs, save_dir, model_key)
+            else:
+                if early_stopping_patience is not None:
+                    epochs_without_improve += 1
+                    if epochs_without_improve >= early_stopping_patience:
+                        print(
+                            f"  Early stopping triggered at epoch {epoch + 1} "
+                            f"(best epoch {best_epoch + 1}, val_acc={best_val_acc:.4f})."
+                        )
+                        break
+        epochs_run = len(history["train_loss"])
+        if epochs_run > 0:
+            plot_history(history, epochs_run, save_dir, model_key)
+            plot_per_class_metrics(history, epochs_run, label_names, save_dir, model_key)
     else:
         print(f"Evaluating {model_key} on test split...")
 
@@ -312,8 +406,11 @@ def main():
         model.load_state_dict(state, strict=False)
         print(f"Loaded best checkpoint from {best_path} for test evaluation.")
 
-    test_loss, test_acc = run_epoch(test_loader, train=False)
-    print(f"Test loss={test_loss:.4f} test_acc={test_acc:.4f}")
+    test_loss, test_acc, test_prec, test_rec, test_f1 = run_epoch(test_loader, train=False)
+    print(
+        f"Test loss={test_loss:.4f} test_acc={test_acc:.4f} "
+        f"test_prec={test_prec:.4f} test_rec={test_rec:.4f} test_f1={test_f1:.4f}"
+    )
 
 
 if __name__ == "__main__":

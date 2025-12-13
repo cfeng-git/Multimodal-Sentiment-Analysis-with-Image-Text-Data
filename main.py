@@ -225,6 +225,8 @@ def main():
         device = torch.device("cpu") 
         print(f'using device: cpu')
     model.to(device)
+    if class_weights is not None:
+        class_weights = class_weights.to(device)
 
     if args.checkpoint:
         ckpt_path = Path(args.checkpoint)
@@ -254,12 +256,23 @@ def main():
             if batch is None:
                 continue
             batch = to_device(batch)
+            model_inputs = {k: v for k, v in batch.items() if k != "labels"}
             with torch.set_grad_enabled(train):
-                outputs = model(**batch)
+                outputs = model(**model_inputs)
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
-                loss = outputs["loss"] if isinstance(outputs, dict) else outputs.loss
-                if loss is None:
-                    loss = torch.nn.functional.cross_entropy(logits, batch["labels"])
+                if loss_type == "cross_entropy":
+                    loss = torch.nn.functional.cross_entropy(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                    )
+                else:
+                    loss = focal_loss(
+                        logits,
+                        batch["labels"],
+                        weight=class_weights,
+                        gamma=focal_gamma,
+                    )
                 if train:
                     loss.backward()
                     optimizer.step()
